@@ -30,14 +30,19 @@ logger = logging.getLogger("ig-bot")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = os.environ.get(
-    "RAPIDAPI_HOST", "instagram-post-reels-stories-downloader-api.p.rapidapi.com"
+    "RAPIDAPI_HOST",
+    "instagram-downloader-download-instagram-stories-videos4.p.rapidapi.com",
 ).strip()
+RAPIDAPI_PATH = os.environ.get("RAPIDAPI_PATH", "/convert").strip()
+if not RAPIDAPI_PATH.startswith("/"):
+    RAPIDAPI_PATH = f"/{RAPIDAPI_PATH}"
+
 WEBHOOK_URL = (
     os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or ""
 ).strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
 
-MAX_TG_BYTES = 49 * 1024 * 1024  # 49 MB safety margin under Telegram's 50 MB bot limit
+MAX_TG_BYTES = 49 * 1024 * 1024  # 49 MB margin under Telegram's 50 MB bot limit
 MAX_CONCURRENT_DOWNLOADS = 4
 
 IG_URL_REGEX = re.compile(
@@ -54,6 +59,26 @@ CDN_HEADERS = {
     "Referer": "https://www.instagram.com/",
 }
 
+IGNORED_KEYS = {
+    "thumbnail",
+    "thumb",
+    "cover",
+    "avatar",
+    "profile_pic",
+    "profile_pic_url",
+}
+CONTAINER_KEYS = (
+    "result",
+    "data",
+    "media",
+    "medias",
+    "items",
+    "links",
+    "carousel",
+    "stories",
+    "highlights",
+)
+
 
 @dataclass
 class MediaItem:
@@ -62,62 +87,75 @@ class MediaItem:
 
 
 def clean_instagram_url(raw_url: str) -> str:
-    """Strip share tracking query params while preserving meaningful ones like img_index."""
+    """Strip tracking params like ?igsh= while keeping img_index if present."""
     parsed = urlparse(raw_url.rstrip(".,!?;)"))
     query = parse_qs(parsed.query)
     kept_query = {}
     if "img_index" in query:
         kept_query["img_index"] = query["img_index"][0]
-    clean_query = urlencode(kept_query)
     return urlunparse(
-        (parsed.scheme or "https", parsed.netloc, parsed.path, "", clean_query, "")
+        (parsed.scheme or "https", parsed.netloc, parsed.path, "", urlencode(kept_query), "")
     )
 
 
-def parse_media_items(payload: dict | list) -> list[MediaItem]:
-    """Normalize common RapidAPI Instagram JSON schemas into deduplicated MediaItems."""
-    raw_list = []
-    if isinstance(payload, list):
-        raw_list = payload
-    elif isinstance(payload, dict):
-        for key in ("result", "data", "media", "items"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                raw_list = val
-                break
-            if isinstance(val, dict):
-                raw_list = [val]
-                break
-        if not raw_list and any(
-            k in payload for k in ("url", "download_url", "video_url", "image_url")
-        ):
-            raw_list = [payload]
-
+def parse_media_items(payload: object) -> list[MediaItem]:
+    """Recursively extract and deduplicate media URLs from RapidAPI JSON responses."""
     seen_urls: set[str] = set()
     items: list[MediaItem] = []
 
-    for entry in raw_list:
-        if not isinstance(entry, dict):
-            continue
+    def add_item(url: str, is_video: bool) -> None:
+        if url.startswith("http") and url not in seen_urls:
+            seen_urls.add(url)
+            items.append(MediaItem(url=url, is_video=is_video))
 
-        video_url = entry.get("video_url")
-        image_url = entry.get("image_url")
-        generic_url = entry.get("url") or entry.get("download_url")
-        media_type = str(entry.get("type") or entry.get("mime") or "").lower()
+    def walk(node: object) -> None:
+        if isinstance(node, list):
+            for element in node:
+                walk(element)
+            return
 
-        chosen_url = video_url or generic_url or image_url
-        if not chosen_url or not isinstance(chosen_url, str) or chosen_url in seen_urls:
-            continue
+        if not isinstance(node, dict):
+            return
 
-        seen_urls.add(chosen_url)
-        is_video = bool(
-            video_url
-            or entry.get("is_video") is True
-            or "video" in media_type
-            or ".mp4" in chosen_url.lower()
-        )
-        items.append(MediaItem(url=chosen_url, is_video=is_video))
+        type_hint = " ".join(
+            str(node.get(k, ""))
+            for k in ("type", "mime", "ext", "format", "name", "media_type")
+        ).lower()
 
+        # 1. Explicit video URL
+        video_url = node.get("video_url") or node.get("hd_url") or node.get("sd_url")
+        if isinstance(video_url, str) and video_url.startswith("http"):
+            add_item(video_url, is_video=True)
+            return
+
+        # 2. Generic URL / download link (can be a string OR a nested list/dict)
+        for key in ("url", "download_url", "link", "src"):
+            val = node.get(key)
+            if isinstance(val, str) and val.startswith("http"):
+                is_vid = (
+                    node.get("is_video") is True
+                    or "video" in type_hint
+                    or "mp4" in type_hint
+                    or ".mp4" in val.lower()
+                )
+                add_item(val, is_video=is_vid)
+                return
+            if isinstance(val, (list, dict)):
+                walk(val)
+                return
+
+        # 3. Explicit image URL
+        image_url = node.get("image_url") or node.get("display_url")
+        if isinstance(image_url, str) and image_url.startswith("http"):
+            add_item(image_url, is_video=False)
+            return
+
+        # 4. Recurse into known container fields
+        for key in CONTAINER_KEYS:
+            if key in node and key not in IGNORED_KEYS:
+                walk(node[key])
+
+    walk(payload)
     return items
 
 
@@ -125,7 +163,7 @@ async def fetch_instagram_media(
     client: httpx.AsyncClient, target_url: str
 ) -> list[MediaItem]:
     """Query the RapidAPI downloader endpoint for any public Instagram URL."""
-    api_url = f"https://{RAPIDAPI_HOST}/instagram/"
+    api_url = f"https://{RAPIDAPI_HOST}{RAPIDAPI_PATH}"
     headers = {
         "x-rapidapi-key": RAPIDAPI_KEY,
         "x-rapidapi-host": RAPIDAPI_HOST,
@@ -140,7 +178,7 @@ async def fetch_instagram_media(
 async def download_media_stream(
     client: httpx.AsyncClient, item: MediaItem, semaphore: asyncio.Semaphore
 ) -> tuple[io.BytesIO | None, MediaItem, float]:
-    """Stream media into memory with a 49 MB cap to protect RAM and Telegram limits."""
+    """Stream media into memory with a 49 MB cap to protect Render RAM and Telegram limits."""
     async with semaphore:
         async with client.stream(
             "GET", item.url, headers=CDN_HEADERS, timeout=60.0
@@ -201,7 +239,6 @@ async def send_downloaded_media(
                 try:
                     await update.message.reply_media_group(media=media_group)
                 except TelegramError:
-                    # Fallback if Telegram rejects mixed aspect ratios in a single album
                     for buf, item in batch:
                         buf.seek(0)
                         if item.is_video:
